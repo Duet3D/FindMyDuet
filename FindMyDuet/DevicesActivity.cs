@@ -10,155 +10,158 @@ using Android.OS;
 using Android.Views;
 using Android.Widget;
 
-namespace com.chham.FindMyDuet
+namespace com.chham.FindMyDuet;
+
+[Activity(Label = "@string/ApplicationName", MainLauncher = true, ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.KeyboardHidden | ConfigChanges.UiMode)]
+public class DevicesActivity : Activity
 {
-    [Activity(Label = "@string/ApplicationName", MainLauncher = true, ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.KeyboardHidden | ConfigChanges.UiMode)]
-    public class DevicesActivity : Activity
+    // Discovery keeps running for as long as the list is shown, this is only how long an empty
+    // list is presented as a scan in progress rather than as an empty network
+    private static readonly TimeSpan SettleTime = TimeSpan.FromSeconds(5);
+
+    // Grace period between stopping and restarting discovery
+    private static readonly TimeSpan RestartDelay = TimeSpan.FromMilliseconds(500);
+
+    private const string AutoConnectPreference = "autoConnect";
+
+    private readonly List<DuetBoard> _boards = [];
+    private WifiManager.MulticastLock _multicastLock;
+    private MDNSFinder _finder;
+    private bool _settling, _autoConnectArmed, _scanPending, _openingBoard;
+    private int _scanId;
+
+    private void UpdateViews()
     {
-        // Discovery keeps running for as long as the list is shown, this is only how long an empty
-        // list is presented as a scan in progress rather than as an empty network
-        private static readonly TimeSpan SettleTime = TimeSpan.FromSeconds(5);
+        bool waiting = _settling && _boards.Count == 0;
+        FindViewById<RelativeLayout>(Resource.Id.rlProgress).Visibility = waiting ? ViewStates.Visible : ViewStates.Gone;
+        FindViewById<LinearLayout>(Resource.Id.llNoDevices).Visibility = (!_settling && _boards.Count == 0) ? ViewStates.Visible : ViewStates.Gone;
+        FindViewById<ListView>(Resource.Id.lvDevices).Visibility = (_boards.Count != 0) ? ViewStates.Visible : ViewStates.Gone;
+        FindViewById<Button>(Resource.Id.btnScanNetwork).Visibility = waiting ? ViewStates.Gone : ViewStates.Visible;
+    }
 
-        // Grace period between stopping and restarting discovery
-        private static readonly TimeSpan RestartDelay = TimeSpan.FromMilliseconds(500);
+    protected override void OnCreate(Bundle savedInstanceState)
+    {
+        base.OnCreate(savedInstanceState);
+        SetContentView(Resource.Layout.Devices);
 
-        private readonly List<DuetBoard> boards = new();
-        private WifiManager.MulticastLock multicastLock;
-        private MDNSFinder finder;
-        private bool settling, autoConnectArmed, scanPending;
-        private int scanId;
+        _multicastLock = ((WifiManager)ApplicationContext.GetSystemService(Context.WifiService)).CreateMulticastLock("FindMyDuet mDNS");
+        _finder = new MDNSFinder(this);
+        _finder.BoardFound += board => RunOnUiThread(() => AddBoard(board));
 
-        private void UpdateViews()
+        FindViewById<Button>(Resource.Id.btnScanNetwork).Click += (sender, args) => { _autoConnectArmed = false; _ = ScanNetworkAsync(); };
+        FindViewById<ListView>(Resource.Id.lvDevices).ItemClick += (sender, args) => OpenBoard(_boards[args.Position]);
+
+        CheckBox autoConnect = FindViewById<CheckBox>(Resource.Id.cbAutoConnect);
+        autoConnect.Checked = GetPreferences(FileCreationMode.Private).GetBoolean(AutoConnectPreference, true);
+        autoConnect.CheckedChange += (sender, args) => GetPreferences(FileCreationMode.Private).Edit().PutBoolean(AutoConnectPreference, args.IsChecked).Apply();
+
+        // A list recreated after the process was killed is reached by leaving the web interface, so it stays on screen
+        _autoConnectArmed = savedInstanceState is null;
+    }
+
+    protected override void OnStart()
+    {
+        base.OnStart();
+
+        // Held for as long as the list is on screen because the WiFi chip keeps filtering multicast
+        // for a moment after the lock is taken, which loses the replies of a scan started right away
+        _multicastLock.Acquire();
+
+        // Android hands out a second OnStart on some launches, which must not disturb a running scan
+        if (!_scanPending && !_finder.IsRunning)
         {
-            bool waiting = settling && boards.Count == 0;
-            FindViewById<RelativeLayout>(Resource.Id.rlProgress).Visibility = waiting ? ViewStates.Visible : ViewStates.Gone;
-            FindViewById<LinearLayout>(Resource.Id.llNoDevices).Visibility = (!settling && boards.Count == 0) ? ViewStates.Visible : ViewStates.Gone;
-            FindViewById<ListView>(Resource.Id.lvDevices).Visibility = (boards.Count != 0) ? ViewStates.Visible : ViewStates.Gone;
-            FindViewById<Button>(Resource.Id.btnScanNetwork).Visibility = waiting ? ViewStates.Gone : ViewStates.Visible;
+            _ = ScanNetworkAsync();
         }
+    }
 
-        protected override void OnCreate(Bundle savedInstanceState)
+    protected override void OnStop()
+    {
+        base.OnStop();
+
+        // Since Android 12 Back keeps the list alive in the background, so the next launch only restarts it.
+        // Leaving the app arms auto-connect for that launch, opening a board or the screen going off does not
+        if (!_openingBoard && ((PowerManager)GetSystemService(PowerService)).IsInteractive)
         {
-            base.OnCreate(savedInstanceState);
-
-            // Set our view from the "main" layout resource
-            SetContentView(Resource.Layout.Devices);
-
-            // Create WiFi locks and mDNS scanner
-            multicastLock = ((WifiManager)ApplicationContext.GetSystemService(Context.WifiService)).CreateMulticastLock("FindMyDuet mDNS");
-            finder = new MDNSFinder(this);
-            finder.BoardFound += board => RunOnUiThread(() => AddBoard(board));
-
-            // Set events
-            FindViewById<Button>(Resource.Id.btnScanNetwork).Click += (sender, args) => { autoConnectArmed = false; _ = ScanNetworkAsync(); };
-            FindViewById<ListView>(Resource.Id.lvDevices).ItemClick += (sender, args) => OpenBoard(boards[args.Position]);
-
-            // Only the first scan of a session skips the list when it finds a single board
-            autoConnectArmed = true;
+            _autoConnectArmed = true;
         }
+        _openingBoard = false;
 
-        protected override void OnStart()
+        _finder.Stop();
+        _multicastLock.Release();
+    }
+
+    private async Task ScanNetworkAsync()
+    {
+        int id = ++_scanId;
+        _scanPending = true;
+        _boards.Clear();
+        RefreshList();
+        _settling = true;
+        UpdateViews();
+
+        try
         {
-            base.OnStart();
-
-            // Held for as long as the list is on screen because the WiFi chip keeps filtering multicast
-            // for a moment after the lock is taken, which loses the replies of a scan started right away
-            multicastLock.Acquire();
-
-            // Android hands out a second OnStart on some launches, which must not disturb a running scan
-            if (!scanPending && !finder.IsRunning)
+            // Discovery is always restarted because the platform reports every service only once per
+            // run, and it always gets a breather first because the listeners are torn down
+            // asynchronously - starting again too soon leaves the platform with discovery stopped
+            _finder.Stop();
+            await Task.Delay(RestartDelay);
+            if (id != _scanId)
             {
-                _ = ScanNetworkAsync();
+                return;
             }
+            _finder.Start();
+            _scanPending = false;
+        }
+        catch (Exception e)
+        {
+            _scanPending = false;
+            _settling = false;
+            UpdateViews();
+            Toast.MakeText(this, GetString(Resource.String.ScanFailed, e.GetType().Name), ToastLength.Long).Show();
+            Console.WriteLine($"ERROR: mDNS scan failed: {e}");
+            return;
         }
 
-        protected override void OnStop()
+        await Task.Delay(SettleTime);
+        if (id != _scanId)
         {
-            base.OnStop();
-
-            finder.Stop();
-            multicastLock.Release();
+            return;
         }
 
-        private async Task ScanNetworkAsync()
+        _settling = false;
+        UpdateViews();
+    }
+
+    private void AddBoard(DuetBoard board)
+    {
+        if (!_boards.Contains(board))
         {
-            int id = ++scanId;
-            scanPending = true;
-            boards.Clear();
+            // The same board is announced once per interface it can be reached on
+            _boards.Add(board);
             RefreshList();
-            settling = true;
             UpdateViews();
 
-            try
+            if (_autoConnectArmed && FindViewById<CheckBox>(Resource.Id.cbAutoConnect).Checked)
             {
-                // Discovery is always restarted because the platform reports every service only once per
-                // run, and it always gets a breather first because the listeners are torn down
-                // asynchronously - starting again too soon leaves the platform with discovery stopped
-                finder.Stop();
-                await Task.Delay(RestartDelay);
-                if (id != scanId)
-                {
-                    return;
-                }
-                finder.Start();
-                scanPending = false;
-            }
-            catch (Exception e)
-            {
-                scanPending = false;
-                settling = false;
-                UpdateViews();
-                Toast.MakeText(this, GetString(Resource.String.ScanFailed, e.GetType().Name), ToastLength.Long).Show();
-                Console.WriteLine($"ERROR: mDNS scan failed: {e}");
-                return;
-            }
-
-            await Task.Delay(SettleTime);
-            if (id != scanId)
-            {
-                return;
-            }
-
-            settling = false;
-            UpdateViews();
-            if (autoConnectArmed && boards.Count == 1)
-            {
-                // If the app is starting and there is only one device available, connect to it immediately
-                OpenBoard(boards[0]);
+                OpenBoard(board);
             }
         }
+    }
 
-        private void AddBoard(DuetBoard board)
-        {
-            if (!boards.Contains(board))
-            {
-                // The same board is announced once per interface it can be reached on
-                boards.Add(board);
-                RefreshList();
-                UpdateViews();
+    // The adapter is rebuilt rather than notified because its Java peer wraps a snapshot of the list
+    private void RefreshList()
+    {
+        FindViewById<ListView>(Resource.Id.lvDevices).Adapter = new ArrayAdapter(this, Android.Resource.Layout.SimpleListItem1, _boards.ToList());
+    }
 
-                if (autoConnectArmed && boards.Count == 1 && !settling)
-                {
-                    // Discovery keeps running past the settle time, so a board that only turns up once the
-                    // list already reads as empty is still the single board the app would have connected to
-                    OpenBoard(board);
-                }
-            }
-        }
+    private void OpenBoard(DuetBoard board)
+    {
+        _autoConnectArmed = false;
+        _openingBoard = true;
 
-        // The adapter is rebuilt rather than notified because its Java peer wraps a snapshot of the list
-        private void RefreshList()
-        {
-            FindViewById<ListView>(Resource.Id.lvDevices).Adapter = new ArrayAdapter(this, Android.Resource.Layout.SimpleListItem1, boards.ToList());
-        }
-
-        private void OpenBoard(DuetBoard board)
-        {
-            autoConnectArmed = false;
-
-            Intent webIntent = new(this, typeof(BrowserActivity));
-            webIntent.PutExtra(BrowserActivity.UrlExtra, board.Url);
-            StartActivity(webIntent);
-        }
+        Intent webIntent = new(this, typeof(BrowserActivity));
+        webIntent.PutExtra(BrowserActivity.UrlExtra, board.Url);
+        StartActivity(webIntent);
     }
 }

@@ -57,4 +57,9 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:id="@+id/btnScanNetwork" />
+    <CheckBox
+        android:text="@string/AutoConnect"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:id="@+id/cbAutoConnect" />
 </LinearLayout>

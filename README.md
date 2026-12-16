@@ -11,7 +11,13 @@ dotnet workload install android
 dotnet build FindMyDuet/FindMyDuet.csproj -t:InstallAndroidDependencies -p:AcceptAndroidSDKLicenses=True
 ```
 
-A JDK 17 or 21 is required as well. Pass `-p:JavaSdkDirectory=<path>` if it is not picked up automatically.
+A JDK 17 or 21 is required as well. Pass `-p:JavaSdkDirectory=<path>` if it is not picked up automatically. `global.json` pins the .NET 10 SDK, so a newer SDK installed alongside it does not take over the build.
+
+The platform-independent parts of the app are covered by unit tests, which run without the Android workload:
+
+```
+dotnet test UnitTests/UnitTests.csproj
+```
 
 Release builds for Google Play are app bundles and have to be signed with the release keystore:
 

@@ -1,246 +1,180 @@
 using System;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.Content;
 using Android.Net.Nsd;
 
-namespace com.chham.FindMyDuet
+namespace com.chham.FindMyDuet;
+
+/// <summary>Finds Duet boards on the local network via mDNS</summary>
+public class MDNSFinder
 {
-    /// <summary>Board discovered on the local network</summary>
-    public class DuetBoard
+    private const string HttpService = "_http._tcp";
+    private const string HttpsService = "_https._tcp";
+
+    private readonly NsdManager _nsdManager;
+
+    // The platform resolves one service at a time, so requests have to be queued
+    private readonly SemaphoreSlim _resolveLock = new(1, 1);
+
+    private DiscoveryListener _httpListener, _httpsListener;
+
+    public MDNSFinder(Context context)
     {
-        public DuetBoard(string displayName, string url)
+        _nsdManager = (NsdManager)context.GetSystemService(Context.NsdService);
+    }
+
+    /// <summary>Raised from a background thread for every board found while discovery is running</summary>
+    public event Action<DuetBoard> BoardFound;
+
+    /// <summary>Whether discovery is currently running</summary>
+    public bool IsRunning => _httpListener is not null;
+
+    /// <summary>Start listening for boards until <see cref="Stop"/> is called</summary>
+    /// <remarks>Does nothing when discovery is already running - tearing the listeners down and
+    /// registering new ones in the same breath leaves the platform with discovery stopped</remarks>
+    public void Start()
+    {
+        if (IsRunning)
         {
-            DisplayName = displayName;
-            Url = url;
+            return;
         }
 
-        /// <summary>Name shown in the device list</summary>
-        public string DisplayName { get; }
+        _httpListener = new DiscoveryListener(this, false);
+        _httpsListener = new DiscoveryListener(this, true);
+        _nsdManager.DiscoverServices(HttpService, NsdProtocol.DnsSd, _httpListener);
+        _nsdManager.DiscoverServices(HttpsService, NsdProtocol.DnsSd, _httpsListener);
+    }
 
-        /// <summary>Address of the web interface including scheme and port</summary>
-        public string Url { get; }
+    /// <summary>Stop listening for boards</summary>
+    public void Stop()
+    {
+        _httpListener?.Stop(_nsdManager);
+        _httpsListener?.Stop(_nsdManager);
+        _httpListener = _httpsListener = null;
+    }
 
-        public override string ToString()
+    private async Task ResolveAsync(NsdServiceInfo serviceInfo, bool secure)
+    {
+        await _resolveLock.WaitAsync();
+        try
         {
-            return DisplayName;
+            ResolveListener listener = new();
+            // ResolveService and NsdServiceInfo.Host are deprecated in favour of RegisterServiceInfoCallback,
+            // which needs API 34 - they still work and keep this to one code path down to the minimum SDK
+#pragma warning disable CA1422
+            _nsdManager.ResolveService(serviceInfo, listener);
+#pragma warning restore CA1422
+
+            DuetBoard board = GetBoard(await listener.Resolved, secure);
+            if (board is not null)
+            {
+                BoardFound?.Invoke(board);
+            }
         }
-
-        public override bool Equals(object obj)
+        finally
         {
-            return obj is DuetBoard other && Url == other.Url;
-        }
-
-        public override int GetHashCode()
-        {
-            return Url.GetHashCode();
+            _resolveLock.Release();
         }
     }
 
-    /// <summary>Finds Duet boards on the local network via mDNS</summary>
-    public class MDNSFinder
+    private static DuetBoard GetBoard(NsdServiceInfo service, bool secure)
     {
-        private const string HttpService = "_http._tcp";
-        private const string HttpsService = "_https._tcp";
-
-        // RRF's own mDNS responders report FIRMWARE_NAME as product whereas the WiFi modules report "DuetWiFi"
-        private const string FirmwareNamePrefix = "RepRapFirmware for ";
-
-        private readonly NsdManager nsdManager;
-
-        // The platform resolves one service at a time, so requests have to be queued
-        private readonly SemaphoreSlim resolveLock = new(1, 1);
-
-        private DiscoveryListener httpListener, httpsListener;
-
-        public MDNSFinder(Context context)
+        if (service is null)
         {
-            nsdManager = (NsdManager)context.GetSystemService(Context.NsdService);
+            return null;
+        }
+        return DuetBoard.FromService(service.ServiceName, GetAttribute(service, "product"), GetAttribute(service, "version"), GetHostAddress(service), service.Port, secure);
+    }
+
+    // Only Android 14 reports more than the single address the platform happens to have picked
+    private static string GetHostAddress(NsdServiceInfo service)
+    {
+        if (OperatingSystem.IsAndroidVersionAtLeast(34))
+        {
+            // Compared as strings because JNI hands back the InetAddress base type, so an Inet4Address type check does not hold
+            return DuetBoard.SelectHostAddress(service.HostAddresses.Select(address => address.HostAddress));
         }
 
-        /// <summary>Raised from a background thread for every board found while discovery is running</summary>
-        public event Action<DuetBoard> BoardFound;
+#pragma warning disable CA1422
+        return service.Host?.HostAddress;
+#pragma warning restore CA1422
+    }
 
-        /// <summary>Whether discovery is currently running</summary>
-        public bool IsRunning => httpListener is not null;
+    private static string GetAttribute(NsdServiceInfo service, string key)
+    {
+        return service.Attributes.TryGetValue(key, out byte[] value) && value is not null ? Encoding.UTF8.GetString(value) : null;
+    }
 
-        /// <summary>Start listening for boards until <see cref="Stop"/> is called</summary>
-        /// <remarks>Does nothing when discovery is already running - tearing the listeners down and
-        /// registering new ones in the same breath leaves the platform with discovery stopped</remarks>
-        public void Start()
+    private class DiscoveryListener : Java.Lang.Object, NsdManager.IDiscoveryListener
+    {
+        private readonly MDNSFinder _finder;
+        private readonly bool _secure;
+
+        public DiscoveryListener(MDNSFinder finder, bool secure)
         {
-            if (IsRunning)
-            {
-                return;
-            }
-
-            httpListener = new DiscoveryListener(this, false);
-            httpsListener = new DiscoveryListener(this, true);
-            nsdManager.DiscoverServices(HttpService, NsdProtocol.DnsSd, httpListener);
-            nsdManager.DiscoverServices(HttpsService, NsdProtocol.DnsSd, httpsListener);
+            _finder = finder;
+            _secure = secure;
         }
 
-        /// <summary>Stop listening for boards</summary>
-        public void Stop()
+        public void Stop(NsdManager manager)
         {
-            httpListener?.Stop(nsdManager);
-            httpsListener?.Stop(nsdManager);
-            httpListener = httpsListener = null;
-        }
-
-        private async Task ResolveAsync(NsdServiceInfo serviceInfo, bool secure)
-        {
-            await resolveLock.WaitAsync();
             try
             {
-                ResolveListener listener = new();
-                // ResolveService and NsdServiceInfo.Host are deprecated in favour of RegisterServiceInfoCallback,
-                // which needs API 34 - they still work and keep this to one code path down to the minimum SDK
-#pragma warning disable CA1422
-                nsdManager.ResolveService(serviceInfo, listener);
-#pragma warning restore CA1422
-
-                DuetBoard board = GetBoard(await listener.Resolved, secure);
-                if (board is not null)
-                {
-                    BoardFound?.Invoke(board);
-                }
+                // Unconditional because a listener whose OnDiscoveryStarted has not fired yet would
+                // otherwise be left registered, and a leaked listener wedges discovery for the session
+                manager.StopServiceDiscovery(this);
             }
-            finally
+            catch (Java.Lang.IllegalArgumentException)
             {
-                resolveLock.Release();
+                // Discovery had already been stopped
             }
         }
 
-        private static DuetBoard GetBoard(NsdServiceInfo service, bool secure)
+        public void OnDiscoveryStarted(string serviceType)
         {
-            if (service is null)
-            {
-                return null;
-            }
-
-            string product = GetAttribute(service, "product"), version = GetAttribute(service, "version");
-            if (product is null || !(product.StartsWith("Duet") || product.StartsWith(FirmwareNamePrefix)))
-            {
-                return null;
-            }
-
-            string hostAddress = GetHostAddress(service);
-            if (hostAddress is null)
-            {
-                return null;
-            }
-
-            string address = hostAddress.Contains(":") ? $"[{hostAddress}]" : hostAddress;
-            string port = (service.Port == (secure ? 443 : 80)) ? "" : $":{service.Port}";
-            string description = product.StartsWith(FirmwareNamePrefix) ? product.Substring(FirmwareNamePrefix.Length) : product;
-            string displayName = (version is null) ? $"{service.ServiceName} ({description})" : $"{service.ServiceName} ({description} {version})";
-
-            return new DuetBoard(displayName, $"{(secure ? "https" : "http")}://{address}{port}");
         }
 
-        // Boards are reachable over both protocols but IPv4 is the safer bet on a home network, and
-        // only Android 14 reports more than the single address it happens to have picked
-        private static string GetHostAddress(NsdServiceInfo service)
+        public void OnDiscoveryStopped(string serviceType)
         {
-            if (OperatingSystem.IsAndroidVersionAtLeast(34))
-            {
-                string fallback = null;
-                foreach (Java.Net.InetAddress address in service.HostAddresses)
-                {
-                    // Tested on the address itself because JNI hands back the InetAddress base type,
-                    // so an Inet4Address type check does not hold
-                    if (address.HostAddress is string hostAddress)
-                    {
-                        if (!hostAddress.Contains(":"))
-                        {
-                            return hostAddress;
-                        }
-                        fallback ??= hostAddress;
-                    }
-                }
-                return fallback;
-            }
-
-#pragma warning disable CA1422
-            return service.Host?.HostAddress;
-#pragma warning restore CA1422
         }
 
-        private static string GetAttribute(NsdServiceInfo service, string key)
+        public void OnServiceFound(NsdServiceInfo serviceInfo)
         {
-            return service.Attributes.TryGetValue(key, out byte[] value) && value is not null ? Encoding.UTF8.GetString(value) : null;
+            _ = _finder.ResolveAsync(serviceInfo, _secure);
         }
 
-        private class DiscoveryListener : Java.Lang.Object, NsdManager.IDiscoveryListener
+        public void OnServiceLost(NsdServiceInfo serviceInfo)
         {
-            private readonly MDNSFinder finder;
-            private readonly bool secure;
-
-            public DiscoveryListener(MDNSFinder parent, bool isSecure)
-            {
-                finder = parent;
-                secure = isSecure;
-            }
-
-            public void Stop(NsdManager manager)
-            {
-                try
-                {
-                    // Unconditional because a listener whose OnDiscoveryStarted has not fired yet would
-                    // otherwise be left registered, and a leaked listener wedges discovery for the session
-                    manager.StopServiceDiscovery(this);
-                }
-                catch (Java.Lang.IllegalArgumentException)
-                {
-                    // Discovery had already been stopped
-                }
-            }
-
-            public void OnDiscoveryStarted(string serviceType)
-            {
-            }
-
-            public void OnDiscoveryStopped(string serviceType)
-            {
-            }
-
-            public void OnServiceFound(NsdServiceInfo serviceInfo)
-            {
-                _ = finder.ResolveAsync(serviceInfo, secure);
-            }
-
-            public void OnServiceLost(NsdServiceInfo serviceInfo)
-            {
-            }
-
-            public void OnStartDiscoveryFailed(string serviceType, NsdFailure errorCode)
-            {
-                Console.WriteLine($"ERROR: mDNS discovery of {serviceType} failed ({errorCode})");
-            }
-
-            public void OnStopDiscoveryFailed(string serviceType, NsdFailure errorCode)
-            {
-            }
         }
 
-        private class ResolveListener : Java.Lang.Object, NsdManager.IResolveListener
+        public void OnStartDiscoveryFailed(string serviceType, NsdFailure errorCode)
         {
-            private readonly TaskCompletionSource<NsdServiceInfo> completion = new();
+            Console.WriteLine($"ERROR: mDNS discovery of {serviceType} failed ({errorCode})");
+        }
 
-            /// <summary>Completes with the resolved service, or with null if it could not be resolved</summary>
-            public Task<NsdServiceInfo> Resolved => completion.Task;
+        public void OnStopDiscoveryFailed(string serviceType, NsdFailure errorCode)
+        {
+        }
+    }
 
-            public void OnServiceResolved(NsdServiceInfo serviceInfo)
-            {
-                completion.TrySetResult(serviceInfo);
-            }
+    private class ResolveListener : Java.Lang.Object, NsdManager.IResolveListener
+    {
+        private readonly TaskCompletionSource<NsdServiceInfo> _completion = new();
 
-            public void OnResolveFailed(NsdServiceInfo serviceInfo, NsdFailure errorCode)
-            {
-                completion.TrySetResult(null);
-            }
+        /// <summary>Completes with the resolved service, or with null if it could not be resolved</summary>
+        public Task<NsdServiceInfo> Resolved => _completion.Task;
+
+        public void OnServiceResolved(NsdServiceInfo serviceInfo)
+        {
+            _completion.TrySetResult(serviceInfo);
+        }
+
+        public void OnResolveFailed(NsdServiceInfo serviceInfo, NsdFailure errorCode)
+        {
+            _completion.TrySetResult(null);
         }
     }
 }
